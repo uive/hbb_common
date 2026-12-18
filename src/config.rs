@@ -68,7 +68,7 @@ lazy_static::lazy_static! {
     static ref ONLINE: Mutex<HashMap<String, i64>> = Default::default();
     pub static ref PROD_RENDEZVOUS_SERVER: RwLock<String> = RwLock::new("".to_owned());
     pub static ref EXE_RENDEZVOUS_SERVER: RwLock<String> = Default::default();
-    // ScanRDP 0.1.0: product name is ScanRDP. This drives the config / log
+    // ScanRDP 0.1.1: product name is ScanRDP. This drives the config / log
     // directories, the IPC pipe name, the install path and the service name,
     // and it makes `is_rustdesk()` false so native UI strings get rebranded.
     pub static ref APP_NAME: RwLock<String> = RwLock::new("ScanRDP".to_owned());
@@ -572,7 +572,10 @@ impl Config2 {
     pub fn get_trusted_device_stores() -> crate::ResultType<(String, String)> {
         let _lock = CONFIG2.read().unwrap();
         let config: Self = try_load_path(Self::file())?;
-        Ok((config.trusted_devices_v2()?.to_owned(), config.trusted_devices))
+        Ok((
+            config.trusted_devices_v2()?.to_owned(),
+            config.trusted_devices,
+        ))
     }
 
     pub fn has_trusted_devices_v2() -> crate::ResultType<bool> {
@@ -1277,16 +1280,45 @@ impl Config {
         config.store();
     }
 
+    /// A stored key pair is usable only when both halves have exactly the length
+    /// sodium's signing keys require.
+    ///
+    /// An empty pair means "never generated" and is created on demand. Any other
+    /// length means the config was truncated or written by an incompatible
+    /// version: signing with it would panic, and no peer can have pinned such a
+    /// key, so it is treated the same as absent and regenerated.
+    fn key_pair_is_usable(key_pair: &KeyPair) -> bool {
+        key_pair.0.len() == sign::SECRETKEYBYTES && key_pair.1.len() == sign::PUBLICKEYBYTES
+    }
+
     pub fn get_key_pair() -> KeyPair {
         // lock here to make sure no gen_keypair more than once
         // no use of CONFIG directly here to ensure no recursive calling in Config::load because of password dec which calling this function
         let mut lock = KEY_PAIR.lock().unwrap();
-        if let Some(p) = lock.as_ref() {
-            return p.clone();
+        let cached_usable = lock.as_ref().map_or(false, Self::key_pair_is_usable);
+        if cached_usable {
+            return lock.as_ref().unwrap().clone();
+        }
+        if lock.is_some() {
+            log::warn!("Cached key pair has an unusable length, reloading it from config");
+            *lock = None;
         }
         let mut config = Config::load_::<Config>("");
-        if config.key_pair.0.is_empty() {
-            log::info!("Generated new keypair for id: {}", config.id);
+        if !Self::key_pair_is_usable(&config.key_pair) {
+            if config.key_pair.0.is_empty() {
+                log::info!("Generated new keypair for id: {}", config.id);
+            } else {
+                // ScanRDP: repair instead of failing every connection. A pair of
+                // the wrong length cannot sign, so no peer can have pinned it and
+                // nothing that works today depends on it - but this machine's
+                // fingerprint does change, so say so loudly.
+                log::warn!(
+                    "Stored key pair has an unusable length (sk={}, pk={}), regenerating it. \
+                     This machine's fingerprint changes and peers must accept it again.",
+                    config.key_pair.0.len(),
+                    config.key_pair.1.len()
+                );
+            }
             let (pk, sk) = sign::gen_keypair();
             let key_pair = (sk.0.to_vec(), pk.0.into());
             config.key_pair = key_pair.clone();
@@ -1300,16 +1332,40 @@ impl Config {
         config.key_pair
     }
 
+    /// Force a new long-term key pair, replacing whatever is cached or stored.
+    ///
+    /// Only for repairing a pair that cannot produce a verifiable signature: a
+    /// peer cannot have pinned an unusable key, so no working trust is lost. The
+    /// machine's fingerprint does change, so peers must accept it again.
+    pub fn regenerate_key_pair() -> KeyPair {
+        let mut lock = KEY_PAIR.lock().unwrap();
+        let (pk, sk) = sign::gen_keypair();
+        let key_pair: KeyPair = (sk.0.to_vec(), pk.0.into());
+        *lock = Some(key_pair.clone());
+        let to_store = key_pair.clone();
+        std::thread::spawn(move || {
+            let mut config = CONFIG.write().unwrap();
+            config.key_pair = to_store;
+            config.store();
+        });
+        key_pair
+    }
+
     pub fn get_cached_pk() -> Option<Vec<u8>> {
         KEY_PAIR.lock().unwrap().clone().map(|k| k.1)
     }
 
     /// Get existing key pair without generating a new one.
-    /// Returns None if no key pair exists in cache or config file.
+    /// Returns None if no usable key pair exists in cache or config file.
     pub fn get_existing_key_pair() -> Option<KeyPair> {
         let mut lock = KEY_PAIR.lock().unwrap();
-        if let Some(p) = lock.as_ref() {
-            return Some(p.clone());
+        let cached = lock.as_ref().cloned();
+        if let Some(p) = cached {
+            return if Self::key_pair_is_usable(&p) {
+                Some(p)
+            } else {
+                None
+            };
         }
 
         // IMPORTANT: this path is called while holding KEY_PAIR lock.
@@ -1317,7 +1373,7 @@ impl Config {
         // call decrypt_* / symmetric_crypt (directly or indirectly), otherwise this
         // can re-enter key loading and deadlock.
         let config = Config::load_::<Config>("");
-        if !config.key_pair.0.is_empty() {
+        if Self::key_pair_is_usable(&config.key_pair) {
             *lock = Some(config.key_pair.clone());
             Some(config.key_pair)
         } else {
@@ -2527,9 +2583,7 @@ impl UserDefaultConfig {
             keys::OPTION_VIEW_STYLE => self.get_string(key, "adaptive", vec!["original"]),
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             keys::OPTION_VIEW_STYLE => self.get_string(key, "original", vec!["adaptive"]),
-            keys::OPTION_KEYBOARD_MODE => {
-                self.get_string(key, "map", vec!["legacy", "translate"])
-            }
+            keys::OPTION_KEYBOARD_MODE => self.get_string(key, "map", vec!["legacy", "translate"]),
             keys::OPTION_SCROLL_STYLE => {
                 self.get_string(key, "scrollauto", vec!["scrolledge", "scrollbar"])
             }
